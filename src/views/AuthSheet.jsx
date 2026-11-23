@@ -26,7 +26,17 @@ export default function AuthSheet({ intent = 'login', onDone, onCancel }) {
   const [error, setError] = useState(null)
   const digits = phoneDigits(phone)
 
-  const fail = (r) => setError(ERR[r.code] || r.message || '잠시 후 다시 시도해 주세요.')
+  const fail = (r) => {
+    if (r.message) console.error('[같이카] 로그인 오류:', r.code, r.message)
+    // 로그인 세션을 못 만든 이유를 구체적으로 알려준다 (원문 오류는 콘솔에만)
+    if (r.code === 'NO_SESSION' && /anonymous sign-ins are disabled/i.test(r.message || '')) {
+      return setError('가입 기능이 아직 켜지지 않았어요. (관리자: Supabase에서 익명 로그인을 켜야 해요)')
+    }
+    if (r.code === 'NO_SESSION' && /rate limit|too many/i.test(r.message || '')) {
+      return setError('지금 가입 요청이 너무 많아요. 잠시 후 다시 시도해 주세요.')
+    }
+    setError(ERR[r.code] || '잠시 후 다시 시도해 주세요.')
+  }
 
   const submitPhone = async (e) => {
     e.preventDefault()

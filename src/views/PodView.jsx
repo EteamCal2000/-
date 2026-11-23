@@ -2,10 +2,10 @@ import { useEffect, useRef, useState } from 'react'
 import QRCode from 'qrcode'
 import { api } from '../api/index.js'
 import { useLive, go, LoadError } from '../App.jsx'
-import { ERR, podState, STATE_LABEL, fmtDate, fmtTime, won, splitFare, shareText, shareUrl, boarded } from '../lib/core.js'
+import { ERR, podState, STATE_LABEL, fmtDate, fmtTime, won, splitFare, shareText, shareUrl, boarded, trustText } from '../lib/core.js'
 import Seats from './Seats.jsx'
 
-export default function PodView({ id, me, notify, requireName }) {
+export default function PodView({ id, me, notify, requireAccount }) {
   const { data: pod, error, reload } = useLive(() => api.getPod(id), [id])
   const isNew = location.hash.includes('new=1')
   const [showShare, setShowShare] = useState(isNew)
@@ -31,6 +31,7 @@ export default function PodView({ id, me, notify, requireName }) {
         <div className="hero-time">{fmtTime(pod.depart_at)}</div>
         <div className="hero-route">{pod.origin} <span className="arrow">→</span> {pod.dest}</div>
         {pod.note && <p className="note">“{pod.note}”</p>}
+        <p className="host-line">모집자 {pod.host_name} · {trustText(pod.trust?.[pod.host_id]).text}</p>
         <div className="hero-meta">
           <Seats n={pod.members.length} cap={pod.capacity} big />
           <span className="lug">캐리어 {lug}/{pod.max_luggage}</span>
@@ -40,14 +41,14 @@ export default function PodView({ id, me, notify, requireName }) {
       {isNew && isHost && (
         <div className="callout">
           <b>팟이 올라갔어요.</b> 아래 글을 복사해 기존 같이카 톡방에 붙여넣으세요.
-          링크를 누른 사람은 <b>가입 없이</b> 바로 합류하고, 인원은 자동으로 갱신돼요.
+          링크를 누른 사람은 바로 합류하고(처음이면 휴대전화로 한 번만 가입), 인원은 자동으로 갱신돼요.
         </div>
       )}
 
       {error && <LoadError what="최신 팟 정보를" onRetry={reload} compact />}
 
       {/* 합류 전에는 '바로 합류'가 첫 화면 안에 보이도록 탑승자 목록보다 먼저 */}
-      {!myMember && <JoinBox pod={pod} s={s} me={me} notify={notify} requireName={requireName} reload={reload} />}
+      {!myMember && <JoinBox pod={pod} s={s} me={me} notify={notify} requireAccount={requireAccount} reload={reload} />}
 
       <section className="block">
         <h2 className="label">확정된 탑승자</h2>
@@ -55,7 +56,8 @@ export default function PodView({ id, me, notify, requireName }) {
           {pod.members.map((m) => (
             <li key={m.user_id} className={m.user_id === me.id ? 'me' : ''}>
               <span className="avatar">{m.nickname.slice(0, 1)}</span>
-              <span className="nm">{m.nickname}{m.user_id === pod.host_id && <em> 모집자</em>}{m.user_id === me.id && <em className="you"> 나</em>}</span>
+              <span className="nm">{m.nickname}{m.user_id === pod.host_id && <em> 모집자</em>}{m.user_id === me.id && <em className="you"> 나</em>}
+                <TrustLine t={pod.trust?.[m.user_id]} /></span>
               <span className="muted">{m.luggage ? `캐리어 ${m.luggage}` : ''}</span>
               {pod.fare != null && (m.boarded === false
                 ? <span className="paid ns">노쇼</span>
@@ -97,7 +99,13 @@ export default function PodView({ id, me, notify, requireName }) {
   )
 }
 
-function JoinBox({ pod, s, me, notify, requireName, reload }) {
+// 신뢰 기록 요약 한 줄 (숫자만. 날짜·경로·동승자·번호는 보여주지 않음)
+function TrustLine({ t }) {
+  const v = trustText(t)
+  return <small className={`trust ${v.warn ? 'warn' : ''}`}>{v.text}</small>
+}
+
+function JoinBox({ pod, s, me, notify, requireAccount, reload }) {
   const [luggage, setLuggage] = useState(0)
   const [busy, setBusy] = useState(false)
   const [result, setResult] = useState(null)
@@ -107,7 +115,7 @@ function JoinBox({ pod, s, me, notify, requireName, reload }) {
     return <section className="block"><div className="closed">{s === 'full' ? '자리가 다 찼어요. 누가 나가면 여기서 바로 보여요.' : `${STATE_LABEL[s]} 팟이에요.`}</div></section>
   }
 
-  const join = () => requireName(async (who) => {
+  const join = () => requireAccount('join', async (who) => {
     setBusy(true); setResult(null)
     const t0 = performance.now()
     try {
@@ -139,6 +147,7 @@ function JoinBox({ pod, s, me, notify, requireName, reload }) {
         {busy ? '확정 중…' : '바로 합류하기'}
       </button>
       <p className="promise">답장 기다릴 필요 없이 바로 확정돼요</p>
+      {!me.id && <p className="promise-sub">처음이면 휴대전화 번호로 한 번만 가입해요</p>}
       {result && !result.ok && result.code === 'DEBT' && <DebtNotice debt={result.debt} />}
       {result && !result.ok && result.code === 'DUPLICATE' && (
         <div className="callout warn">
@@ -155,8 +164,8 @@ export function DebtNotice({ debt }) {
   if (!debt) return null
   return (
     <div className="callout warn">
-      <b>{debt.host}님에게 보내지 않은 정산 {won(debt.amount)}이 있어요.</b>
-      정산을 마치기 전까지는 새 팟을 만들거나 합류할 수 없어요. 송금하면 바로 풀려요.
+      <b>{debt.host}님에게 보내지 않은 정산 {won(debt.amount)}이 있어요.</b>{' '}
+      정산을 마치기 전까지는 새 팟을 만들거나 합류하거나 탈퇴할 수 없어요. 송금하면 바로 풀려요.
       <button className="link" onClick={() => go(`/p/${debt.pod}`)}>정산하러 가기 →</button>
     </div>
   )

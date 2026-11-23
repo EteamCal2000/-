@@ -14,7 +14,7 @@ function defaultTime() {
   return localInputValue(d)
 }
 
-export default function CreateView({ me, notify, requireName }) {
+export default function CreateView({ me, notify, requireAccount }) {
   const [f, setF] = useState({
     origin: '한동대 택시정류장', dest: '포항역', at: defaultTime(),
     capacity: 4, maxLuggage: 2, luggage: 0, note: '',
@@ -34,7 +34,7 @@ export default function CreateView({ me, notify, requireName }) {
     e.preventDefault()
     if (f.origin === f.dest) return notify('출발지와 도착지가 같아요.', 'warn')
     if (new Date(f.at).getTime() < Date.now() - 5 * 60000) return notify('이미 지난 시각이에요.', 'warn')
-    requireName(async (who) => {
+    requireAccount('create', async (who) => {
       setBusy(true)
       try {
         const r = await api.createPod(who, { ...f, departAt: new Date(f.at).toISOString() })

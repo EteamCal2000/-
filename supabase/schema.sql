@@ -1,12 +1,93 @@
 -- =============================================================
--- 같이카 MVP — Supabase 스키마
+-- 같이카 — Supabase 스키마 (v3: 멤버십 · 신뢰 기록)
 -- Supabase 대시보드 > SQL Editor 에 전체를 붙여넣고 Run 하세요.
--- 여러 번 실행해도 안전합니다(데모 데이터는 매번 새로 만들어짐).
+-- 여러 번 실행해도 안전합니다(데모 팟만 매번 새로 만들어짐).
+--
+-- 실행 전 대시보드 설정:
+--   Authentication > Sign In / Providers > "Allow anonymous sign-ins" 켜기
+--   (계정은 익명 로그인 세션 위에 전화번호로 만듭니다. 비용 0원)
+--
+-- v2 → v3 처음 실행 시 기존 팟·멤버·채팅 기록을 한 번 초기화합니다.
 -- =============================================================
 
 create extension if not exists pgcrypto;
 
--- ---------- 테이블 ----------
+-- =============================================================
+-- 1. 비공개 영역 (private 스키마)
+--    Supabase API는 public 스키마만 외부에 노출합니다. 전화번호는 여기 두어
+--    어떤 API 요청으로도 직접 조회할 수 없게 하고, RLS도 켜서 이중으로 막습니다.
+-- =============================================================
+create schema if not exists private;
+revoke all on schema private from public;
+do $$ begin
+  execute 'revoke all on schema private from anon, authenticated';
+exception when undefined_object then null; end $$;
+
+create table if not exists private.settings (
+  key   text primary key,
+  value text not null
+);
+-- mock_otp = true : 테스트 단계. 인증번호는 숫자 4~6자리면 통과 (실제 문자 발송 없음)
+-- mock_otp = false: 실제 문자 인증. Supabase Auth가 인증한 번호(auth.jwt()의 phone)만 인정
+insert into private.settings(key, value) values ('mock_otp', 'true') on conflict (key) do nothing;
+
+create table if not exists private.accounts (
+  id            uuid primary key default gen_random_uuid(),
+  phone         text unique,                 -- '+821012345678' 형식. 1번호 = 1계정 (DB가 중복을 막음)
+  nickname      text not null check (char_length(nickname) between 1 and 12),
+  is_demo       boolean not null default false,
+  consented_at  timestamptz,                 -- 개인정보 수집·이용 동의 시각
+  created_at    timestamptz not null default now(),
+  last_seen_at  timestamptz not null default now(),
+  deleted_at    timestamptz,                 -- 탈퇴 시각 (탈퇴하면 phone은 즉시 null)
+  constraint phone_format check (phone is null or phone ~ '^\+8210[0-9]{8}$'),
+  constraint phone_required check (phone is not null or is_demo or deleted_at is not null)
+);
+
+-- 로그인 세션(익명 로그인 ID) → 계정. 같은 번호로 다른 기기에서 들어오면 같은 계정에 연결
+create table if not exists private.account_sessions (
+  auth_uid    uuid primary key references auth.users(id) on delete cascade,
+  account_id  uuid not null references private.accounts(id) on delete cascade,
+  linked_at   timestamptz not null default now()
+);
+
+alter table private.settings         enable row level security;
+alter table private.accounts         enable row level security;
+alter table private.account_sessions enable row level security;
+-- 정책을 하나도 만들지 않음 = 직접 조회 불가. 아래 security definer 함수만 접근
+revoke all on all tables in schema private from public;
+do $$ begin
+  execute 'revoke all on all tables in schema private from anon, authenticated';
+exception when undefined_object then null; end $$;
+
+-- 전화번호 정규화: 010-1234-5678 / 01012345678 / +82 10 1234 5678 → +821012345678
+create or replace function private.normalize_phone(p text)
+returns text language sql immutable as $$
+  select case
+    when d ~ '^010[0-9]{8}$'   then '+82' || substr(d, 2)
+    when d ~ '^8210[0-9]{8}$'  then '+' || d
+    else null end
+  from (select regexp_replace(coalesce(p, ''), '[^0-9]', '', 'g') as d) s
+$$;
+
+create or replace function private.mask_phone(p text)
+returns text language sql immutable as $$
+  select case when p is null then null else '010-****-' || right(p, 4) end
+$$;
+
+-- 지금 로그인한 사람의 계정 ID (없으면 null). 모든 쓰기 함수는 이것으로만 사람을 판단
+create or replace function private.current_account()
+returns uuid language sql stable security definer set search_path = '' as $$
+  select s.account_id
+  from private.account_sessions s
+  join private.accounts a on a.id = s.account_id
+  where s.auth_uid = auth.uid() and a.deleted_at is null
+$$;
+
+-- =============================================================
+-- 2. 공개 테이블 (팟 · 멤버 · 채팅). user_id/host_id = 계정 ID(무작위 UUID 문자열)
+--    전화번호는 이 테이블들에 절대 들어가지 않습니다.
+-- =============================================================
 create table if not exists pods (
   id          uuid primary key default gen_random_uuid(),
   host_id     text not null,
@@ -21,6 +102,7 @@ create table if not exists pods (
   status      text not null default 'open' check (status in ('open','cancelled')),
   created_at  timestamptz not null default now()
 );
+alter table pods add column if not exists fare_set_at timestamptz;   -- v3: 정산 요청 시각 (정산 기한 계산용)
 
 create table if not exists members (
   pod_id    uuid not null references pods(id) on delete cascade,
@@ -31,8 +113,6 @@ create table if not exists members (
   joined_at timestamptz not null default now(),
   primary key (pod_id, user_id)
 );
-
--- v2: 탑승 확인(노쇼) — 이미 만든 DB에도 컬럼 추가
 alter table members add column if not exists boarded boolean not null default true;
 
 create table if not exists messages (
@@ -48,11 +128,9 @@ create index if not exists members_user_idx on members(user_id);
 create index if not exists pods_depart_idx on pods(depart_at);
 create index if not exists messages_pod_idx on messages(pod_id);
 
--- ---------- 보안: 읽기만 허용, 쓰기는 아래 함수로만 ----------
 alter table pods     enable row level security;
 alter table members  enable row level security;
 alter table messages enable row level security;
-
 drop policy if exists "read pods" on pods;
 drop policy if exists "read members" on members;
 drop policy if exists "read messages" on messages;
@@ -60,9 +138,34 @@ create policy "read pods"     on pods     for select using (true);
 create policy "read members"  on members  for select using (true);
 create policy "read messages" on messages for select using (true);
 
--- ---------- 공통: 같은 사람이 비슷한 시간(±60분)의 다른 팟에 이미 있는지 ----------
-create or replace function _conflicting_pod(p_user text, p_at timestamptz, p_except uuid)
-returns uuid language sql stable as $$
+-- ---------- v2 → v3 한 번만: 기기 ID로 쌓인 기존 기록 초기화 ----------
+do $$ begin
+  if coalesce((select value from private.settings where key = 'schema_version'), '') <> '3' then
+    truncate pods, members, messages;
+    insert into private.settings(key, value) values ('schema_version', '3')
+      on conflict (key) do update set value = excluded.value;
+  end if;
+end $$;
+
+-- =============================================================
+-- 3. 예전 함수 제거: 브라우저가 보낸 사용자 ID를 믿던 버전은 남겨두면 위장에 쓰일 수 있음
+-- =============================================================
+drop function if exists create_pod(text, text, text, text, timestamptz, int, int, int, text);
+drop function if exists join_pod(uuid, text, text, int);
+drop function if exists leave_pod(uuid, text);
+drop function if exists set_fare(uuid, text, int);
+drop function if exists set_fare(uuid, text, int, text[]);
+drop function if exists mark_paid(uuid, text, boolean);
+drop function if exists send_message(uuid, text, text);
+drop function if exists _conflicting_pod(text, timestamptz, uuid);
+drop function if exists _unpaid(text);
+
+-- =============================================================
+-- 4. 규칙 함수 (내부용)
+-- =============================================================
+-- 같은 사람이 ±60분 안의 다른 팟에 이미 확정돼 있는지
+create or replace function private.conflicting_pod(p_user text, p_at timestamptz, p_except uuid)
+returns uuid language sql stable set search_path = public as $$
   select p.id from members m join pods p on p.id = m.pod_id
   where m.user_id = p_user
     and p.id <> coalesce(p_except, '00000000-0000-0000-0000-000000000000'::uuid)
@@ -71,9 +174,9 @@ returns uuid language sql stable as $$
   limit 1
 $$;
 
--- ---------- 미정산 확인: 탑승했는데 송금 안 한 정산이 있으면 새 팟 참여 불가 ----------
-create or replace function _unpaid(p_user text)
-returns json language sql stable as $$
+-- 탑승했는데 송금 표시를 안 한 정산 (있으면 새 팟 참여·탈퇴 불가)
+create or replace function private.unpaid(p_user text)
+returns json language sql stable set search_path = public as $$
   select json_build_object('pod', p.id, 'amount',
            (ceil(p.fare::numeric / greatest((select count(*) from members b where b.pod_id = p.id and b.boarded), 1) / 10) * 10)::int,
            'host', p.host_name)
@@ -83,145 +186,315 @@ returns json language sql stable as $$
   order by p.depart_at limit 1
 $$;
 
--- ---------- 팟 만들기 (Host 자동 합류) ----------
-create or replace function create_pod(
-  p_user text, p_name text, p_origin text, p_dest text, p_at timestamptz,
+create or replace function private.me_or_null()
+returns private.accounts language sql stable security definer set search_path = '' as $$
+  select a.* from private.accounts a where a.id = private.current_account()
+$$;
+
+-- =============================================================
+-- 5. 계정 함수 (공개 API)
+-- =============================================================
+-- 전화번호로 로그인/가입. 인증번호 확인 방식은 private.settings 의 mock_otp 한 줄로 바뀜.
+-- 반환: ok + account | NEED_PROFILE(새 번호: 닉네임·동의 필요) | 오류 코드
+create or replace function public.sign_in_with_phone(
+  p_phone text, p_code text, p_nickname text default null, p_consent boolean default false)
+returns json language plpgsql security definer set search_path = '' as $$
+declare
+  v_uid   uuid := auth.uid();
+  v_mock  boolean;
+  v_phone text;
+  v_acc   private.accounts;
+  v_new   boolean := false;
+  v_nick  text := nullif(btrim(coalesce(p_nickname, '')), '');
+begin
+  if v_uid is null then return json_build_object('ok', false, 'code', 'NO_SESSION'); end if;
+
+  select value = 'true' into v_mock from private.settings where key = 'mock_otp';
+  if coalesce(v_mock, false) then
+    -- [테스트 단계] 실제 문자 없음: 숫자 4~6자리면 통과
+    v_phone := private.normalize_phone(p_phone);
+    if v_phone is null then return json_build_object('ok', false, 'code', 'BAD_PHONE'); end if;
+    if coalesce(p_code, '') !~ '^[0-9]{4,6}$' then return json_build_object('ok', false, 'code', 'BAD_CODE'); end if;
+  else
+    -- [실제 인증] Supabase Auth가 문자로 인증한 번호만 인정 (사용자가 입력한 값은 무시)
+    v_phone := private.normalize_phone(auth.jwt() ->> 'phone');
+    if v_phone is null then return json_build_object('ok', false, 'code', 'NOT_VERIFIED'); end if;
+  end if;
+
+  perform pg_advisory_xact_lock(hashtext(v_phone));   -- 같은 번호 동시 가입 직렬화
+  select * into v_acc from private.accounts where phone = v_phone;
+
+  if not found then
+    if v_nick is null then return json_build_object('ok', false, 'code', 'NEED_PROFILE'); end if;
+    if char_length(v_nick) > 12 then return json_build_object('ok', false, 'code', 'BAD_NICKNAME'); end if;
+    if not coalesce(p_consent, false) then return json_build_object('ok', false, 'code', 'CONSENT_REQUIRED'); end if;
+    insert into private.accounts(phone, nickname, consented_at)
+    values (v_phone, v_nick, now())
+    on conflict (phone) do nothing
+    returning * into v_acc;
+    if v_acc.id is null then select * into v_acc from private.accounts where phone = v_phone; end if;
+    v_new := true;
+  end if;
+
+  insert into private.account_sessions(auth_uid, account_id) values (v_uid, v_acc.id)
+  on conflict (auth_uid) do update set account_id = excluded.account_id, linked_at = now();
+  update private.accounts set last_seen_at = now() where id = v_acc.id;
+
+  return json_build_object('ok', true, 'code', case when v_new then 'CREATED' else 'SIGNED_IN' end,
+    'account', json_build_object('id', v_acc.id, 'nickname', v_acc.nickname, 'phone_masked', private.mask_phone(v_acc.phone)));
+end $$;
+
+-- 내 계정 (본인만, 번호는 가려서)
+create or replace function public.my_account()
+returns json language plpgsql security definer set search_path = '' as $$
+declare v_acc private.accounts;
+begin
+  v_acc := private.me_or_null();
+  if v_acc.id is null then return null; end if;
+  update private.accounts set last_seen_at = now() where id = v_acc.id;
+  return json_build_object('id', v_acc.id, 'nickname', v_acc.nickname,
+    'phone_masked', private.mask_phone(v_acc.phone), 'created_at', v_acc.created_at);
+end $$;
+
+-- 이 기기에서 로그아웃 (계정은 유지)
+create or replace function public.sign_out_device()
+returns json language sql security definer set search_path = '' as $$
+  delete from private.account_sessions where auth_uid = auth.uid();
+  select json_build_object('ok', true, 'code', 'SIGNED_OUT');
+$$;
+
+-- 회원 탈퇴: 미정산·참여 중이면 불가. 번호와 세션은 즉시 삭제, 팟 기록은 익명으로 남김
+create or replace function public.delete_account()
+returns json language plpgsql security definer set search_path = '' as $$
+declare v_me uuid := private.current_account(); v_debt json; v_pod uuid; v_label text := '탈퇴한 멤버';
+begin
+  if v_me is null then return json_build_object('ok', false, 'code', 'AUTH_REQUIRED'); end if;
+  perform pg_advisory_xact_lock(hashtext(v_me::text));
+  v_debt := private.unpaid(v_me::text);
+  if v_debt is not null then return json_build_object('ok', false, 'code', 'DEBT', 'debt', v_debt); end if;
+  select p.id into v_pod from public.members m join public.pods p on p.id = m.pod_id
+   where m.user_id = v_me::text and p.status = 'open' and p.fare is null
+     and p.depart_at > now() - interval '1 day'
+   limit 1;
+  if v_pod is not null then return json_build_object('ok', false, 'code', 'ACTIVE_POD', 'pod', v_pod); end if;
+
+  update private.accounts set phone = null, nickname = v_label, deleted_at = now() where id = v_me;
+  delete from private.account_sessions where account_id = v_me;
+  update public.members  set nickname  = v_label where user_id = v_me::text;
+  update public.messages set nickname  = v_label where user_id = v_me::text;
+  update public.pods     set host_name = v_label where host_id = v_me::text;
+  return json_build_object('ok', true, 'code', 'DELETED');
+end $$;
+
+-- 신뢰 기록 요약 (누구나 조회 가능, 숫자만. 날짜·경로·동승자·번호는 돌려주지 않음)
+--   rides   : 정산까지 끝난 팟에 실제로 탄 횟수 (모집자 포함)
+--   owed    : 동승자로 송금해야 했던 횟수 (정산 요청 후 48시간이 지났거나 이미 송금한 것만)
+--   settled : 그중 송금 표시를 한 횟수 (본인 표시 기준)
+--   noshow  : 최근 90일 노쇼 횟수
+create or replace function public.trust_summary(p_ids text[])
+returns table(user_id text, rides int, owed int, settled int, noshow int)
+language sql stable security definer set search_path = public as $$
+  select u.id,
+    count(*) filter (where m.boarded and p.fare is not null)::int,
+    count(*) filter (where m.boarded and p.fare is not null and p.host_id <> u.id
+                       and (m.paid or p.fare_set_at < now() - interval '48 hours'))::int,
+    count(*) filter (where m.boarded and p.fare is not null and p.host_id <> u.id and m.paid)::int,
+    count(*) filter (where not m.boarded and p.fare is not null and p.depart_at > now() - interval '90 days')::int
+  from unnest(p_ids[1:30]) as u(id)
+  left join members m on m.user_id = u.id
+  left join pods p on p.id = m.pod_id
+  group by u.id
+$$;
+
+-- 내 탑승 기록 원본 (본인만)
+create or replace function public.my_records()
+returns json language sql stable security definer set search_path = public as $$
+  select coalesce(json_agg(r order by r.depart_at desc), '[]'::json) from (
+    select p.id as pod, p.depart_at, p.origin, p.dest, p.fare,
+           (p.host_id = m.user_id) as is_host, m.boarded, m.paid,
+           case when p.fare is null then null
+                else (ceil(p.fare::numeric / greatest((select count(*) from members b where b.pod_id = p.id and b.boarded), 1) / 10) * 10)::int end as share
+    from members m join pods p on p.id = m.pod_id
+    where m.user_id = private.current_account()::text and p.status = 'open' and p.fare is not null
+    limit 100
+  ) r
+$$;
+
+-- =============================================================
+-- 6. 팟 함수 (공개 API) — 사용자 ID 인자 없음. 서버가 로그인 세션으로 직접 판단
+-- =============================================================
+create or replace function public.create_pod(
+  p_origin text, p_dest text, p_at timestamptz,
   p_capacity int, p_max_luggage int, p_luggage int, p_note text)
 returns json language plpgsql security definer set search_path = public as $$
-declare v_id uuid; v_conflict uuid; v_debt json;
+declare v_me private.accounts; v_id uuid; v_conflict uuid; v_debt json;
 begin
-  perform pg_advisory_xact_lock(hashtext(p_user));
-  v_debt := _unpaid(p_user);
-  if v_debt is not null then
-    return json_build_object('ok', false, 'code', 'DEBT', 'debt', v_debt);
-  end if;
-  v_conflict := _conflicting_pod(p_user, p_at, null);
-  if v_conflict is not null then
-    return json_build_object('ok', false, 'code', 'DUPLICATE', 'conflict', v_conflict);
-  end if;
-  if p_luggage > p_max_luggage then
-    return json_build_object('ok', false, 'code', 'LUGGAGE');
-  end if;
+  v_me := private.me_or_null();
+  if v_me.id is null then return json_build_object('ok', false, 'code', 'AUTH_REQUIRED'); end if;
+  perform pg_advisory_xact_lock(hashtext(v_me.id::text));
+  v_debt := private.unpaid(v_me.id::text);
+  if v_debt is not null then return json_build_object('ok', false, 'code', 'DEBT', 'debt', v_debt); end if;
+  v_conflict := private.conflicting_pod(v_me.id::text, p_at, null);
+  if v_conflict is not null then return json_build_object('ok', false, 'code', 'DUPLICATE', 'conflict', v_conflict); end if;
+  if p_luggage > p_max_luggage then return json_build_object('ok', false, 'code', 'LUGGAGE'); end if;
   insert into pods(host_id, host_name, origin, dest, depart_at, capacity, max_luggage, note)
-  values (p_user, p_name, p_origin, p_dest, p_at, p_capacity, p_max_luggage, coalesce(p_note, ''))
+  values (v_me.id::text, v_me.nickname, p_origin, p_dest, p_at, p_capacity, p_max_luggage, coalesce(p_note, ''))
   returning id into v_id;
-  insert into members(pod_id, user_id, nickname, luggage) values (v_id, p_user, p_name, p_luggage);
+  insert into members(pod_id, user_id, nickname, luggage) values (v_id, v_me.id::text, v_me.nickname, p_luggage);
   return json_build_object('ok', true, 'code', 'CREATED', 'id', v_id);
 end $$;
 
--- ---------- 합류: 행 잠금으로 동시 합류 시에도 정원 초과(중복 확정) 0건 ----------
-create or replace function join_pod(p_pod uuid, p_user text, p_name text, p_luggage int)
+-- 합류: 행 잠금으로 동시 합류 시에도 정원 초과(중복 확정) 0건
+create or replace function public.join_pod(p_pod uuid, p_luggage int)
 returns json language plpgsql security definer set search_path = public as $$
-declare v_pod pods; v_count int; v_lug int; v_conflict uuid; v_debt json;
+declare v_me private.accounts; v_pod pods; v_count int; v_lug int; v_conflict uuid; v_debt json;
 begin
-  perform pg_advisory_xact_lock(hashtext(p_user));          -- 같은 사람의 동시 신청 직렬화
-  v_debt := _unpaid(p_user);
-  if v_debt is not null then
-    return json_build_object('ok', false, 'code', 'DEBT', 'debt', v_debt);
-  end if;
-  select * into v_pod from pods where id = p_pod for update; -- 같은 팟의 동시 합류 직렬화
-  if not found or v_pod.status <> 'open' then
-    return json_build_object('ok', false, 'code', 'CLOSED');
-  end if;
-  if v_pod.fare is not null then
-    return json_build_object('ok', false, 'code', 'DEPARTED');
-  end if;
-  if exists (select 1 from members where pod_id = p_pod and user_id = p_user) then
+  v_me := private.me_or_null();
+  if v_me.id is null then return json_build_object('ok', false, 'code', 'AUTH_REQUIRED'); end if;
+  perform pg_advisory_xact_lock(hashtext(v_me.id::text));
+  v_debt := private.unpaid(v_me.id::text);
+  if v_debt is not null then return json_build_object('ok', false, 'code', 'DEBT', 'debt', v_debt); end if;
+  select * into v_pod from pods where id = p_pod for update;
+  if not found or v_pod.status <> 'open' then return json_build_object('ok', false, 'code', 'CLOSED'); end if;
+  if v_pod.fare is not null then return json_build_object('ok', false, 'code', 'DEPARTED'); end if;
+  if exists (select 1 from members where pod_id = p_pod and user_id = v_me.id::text) then
     return json_build_object('ok', true, 'code', 'ALREADY');
   end if;
-  v_conflict := _conflicting_pod(p_user, v_pod.depart_at, p_pod);
-  if v_conflict is not null then
-    return json_build_object('ok', false, 'code', 'DUPLICATE', 'conflict', v_conflict);
-  end if;
+  v_conflict := private.conflicting_pod(v_me.id::text, v_pod.depart_at, p_pod);
+  if v_conflict is not null then return json_build_object('ok', false, 'code', 'DUPLICATE', 'conflict', v_conflict); end if;
   select count(*), coalesce(sum(luggage), 0) into v_count, v_lug from members where pod_id = p_pod;
-  if v_count >= v_pod.capacity then
-    return json_build_object('ok', false, 'code', 'FULL');
-  end if;
-  if v_lug + p_luggage > v_pod.max_luggage then
-    return json_build_object('ok', false, 'code', 'LUGGAGE');
-  end if;
-  insert into members(pod_id, user_id, nickname, luggage) values (p_pod, p_user, p_name, p_luggage);
+  if v_count >= v_pod.capacity then return json_build_object('ok', false, 'code', 'FULL'); end if;
+  if v_lug + p_luggage > v_pod.max_luggage then return json_build_object('ok', false, 'code', 'LUGGAGE'); end if;
+  insert into members(pod_id, user_id, nickname, luggage) values (p_pod, v_me.id::text, v_me.nickname, p_luggage);
   return json_build_object('ok', true, 'code', 'JOINED', 'count', v_count + 1);
 end $$;
 
--- ---------- 나가기 (Host가 나가면 팟 취소) ----------
-create or replace function leave_pod(p_pod uuid, p_user text)
+-- 나가기 (Host가 나가면 팟 취소)
+create or replace function public.leave_pod(p_pod uuid)
 returns json language plpgsql security definer set search_path = public as $$
-declare v_pod pods;
+declare v_me uuid := private.current_account(); v_pod pods;
 begin
+  if v_me is null then return json_build_object('ok', false, 'code', 'AUTH_REQUIRED'); end if;
   select * into v_pod from pods where id = p_pod for update;
   if not found then return json_build_object('ok', false, 'code', 'CLOSED'); end if;
   if v_pod.fare is not null then return json_build_object('ok', false, 'code', 'DEPARTED'); end if;
-  if v_pod.host_id = p_user then
+  if v_pod.host_id = v_me::text then
     update pods set status = 'cancelled' where id = p_pod;
   else
-    delete from members where pod_id = p_pod and user_id = p_user;
+    delete from members where pod_id = p_pod and user_id = v_me::text;
+    if not found then return json_build_object('ok', false, 'code', 'NOT_MEMBER'); end if;
   end if;
   return json_build_object('ok', true, 'code', 'LEFT');
 end $$;
 
--- ---------- 정산: Host가 총 요금 + 실제 탑승하지 않은 사람(노쇼) 입력 ----------
-drop function if exists set_fare(uuid, text, int);
-create or replace function set_fare(p_pod uuid, p_user text, p_fare int, p_noshow text[] default '{}')
+-- 정산: Host가 총 요금 + 실제 탑승하지 않은 사람(노쇼) 입력
+create or replace function public.set_fare(p_pod uuid, p_fare int, p_noshow text[] default '{}')
 returns json language plpgsql security definer set search_path = public as $$
+declare v_me uuid := private.current_account();
 begin
-  if p_fare is null or p_fare < 1000 or p_fare > 200000 then
-    return json_build_object('ok', false, 'code', 'BAD_FARE');
-  end if;
-  update pods set fare = p_fare where id = p_pod and host_id = p_user and status = 'open';
+  if v_me is null then return json_build_object('ok', false, 'code', 'AUTH_REQUIRED'); end if;
+  if p_fare is null or p_fare < 1000 or p_fare > 200000 then return json_build_object('ok', false, 'code', 'BAD_FARE'); end if;
+  update pods set fare = p_fare, fare_set_at = now()
+   where id = p_pod and host_id = v_me::text and status = 'open' and fare is null;
   if not found then return json_build_object('ok', false, 'code', 'NOT_HOST'); end if;
-  update members set paid = true where pod_id = p_pod and user_id = p_user; -- Host는 이미 결제함
-  update members set boarded = false, paid = true                            -- 노쇼는 정산에서 제외
-   where pod_id = p_pod and user_id = any(coalesce(p_noshow, '{}')) and user_id <> p_user;
+  update members set paid = true where pod_id = p_pod and user_id = v_me::text;      -- Host는 이미 결제함
+  update members set boarded = false, paid = true                                    -- 노쇼는 정산에서 제외
+   where pod_id = p_pod and user_id = any(coalesce(p_noshow, '{}')) and user_id <> v_me::text;
   return json_build_object('ok', true, 'code', 'FARE_SET');
 end $$;
 
-create or replace function mark_paid(p_pod uuid, p_user text, p_paid boolean)
+-- 송금 표시 (본인 것만)
+create or replace function public.mark_paid(p_pod uuid, p_paid boolean)
 returns json language plpgsql security definer set search_path = public as $$
+declare v_me uuid := private.current_account();
 begin
-  update members set paid = p_paid where pod_id = p_pod and user_id = p_user;
+  if v_me is null then return json_build_object('ok', false, 'code', 'AUTH_REQUIRED'); end if;
+  update members m set paid = p_paid
+   from pods p
+   where m.pod_id = p_pod and m.user_id = v_me::text and p.id = m.pod_id and p.fare is not null and m.boarded;
   if not found then return json_build_object('ok', false, 'code', 'NOT_MEMBER'); end if;
   return json_build_object('ok', true, 'code', 'PAID');
 end $$;
 
--- ---------- 채팅 (멤버만) ----------
-create or replace function send_message(p_pod uuid, p_user text, p_body text)
+-- 채팅 (멤버만)
+create or replace function public.send_message(p_pod uuid, p_body text)
 returns json language plpgsql security definer set search_path = public as $$
-declare v_name text;
+declare v_me uuid := private.current_account(); v_name text;
 begin
-  select nickname into v_name from members where pod_id = p_pod and user_id = p_user;
+  if v_me is null then return json_build_object('ok', false, 'code', 'AUTH_REQUIRED'); end if;
+  select nickname into v_name from members where pod_id = p_pod and user_id = v_me::text;
   if v_name is null then return json_build_object('ok', false, 'code', 'NOT_MEMBER'); end if;
-  insert into messages(pod_id, user_id, nickname, body) values (p_pod, p_user, v_name, left(trim(p_body), 500));
+  insert into messages(pod_id, user_id, nickname, body) values (p_pod, v_me::text, v_name, left(btrim(p_body), 500));
   return json_build_object('ok', true, 'code', 'SENT');
 end $$;
 
--- "Automatically expose new tables"를 껐어도 동작하도록 명시적으로 권한 부여 (읽기만)
-grant usage on schema public to anon, authenticated;
-grant select on pods, members, messages to anon, authenticated;
-grant execute on function create_pod, join_pod, leave_pod, set_fare, mark_paid, send_message to anon, authenticated;
+-- =============================================================
+-- 7. 권한: 읽기는 누구나, 쓰기 함수는 로그인한 사람만. 내부 함수는 외부 호출 불가
+-- =============================================================
+revoke execute on all functions in schema private from public;
+revoke execute on function
+  public.sign_in_with_phone(text, text, text, boolean), public.my_account(), public.sign_out_device(),
+  public.delete_account(), public.my_records(), public.create_pod(text, text, timestamptz, int, int, int, text),
+  public.join_pod(uuid, int), public.leave_pod(uuid), public.set_fare(uuid, int, text[]),
+  public.mark_paid(uuid, boolean), public.send_message(uuid, text), public.trust_summary(text[])
+  from public;
+do $$ begin
+  execute 'revoke execute on all functions in schema private from anon, authenticated';
+  execute 'grant usage on schema public to anon, authenticated';
+  execute 'grant select on pods, members, messages to anon, authenticated';
+  execute 'revoke insert, update, delete, truncate on pods, members, messages from anon, authenticated';
+  execute 'grant execute on function public.trust_summary(text[]) to anon, authenticated';
+  execute 'revoke execute on function
+    public.sign_in_with_phone(text, text, text, boolean), public.my_account(), public.sign_out_device(),
+    public.delete_account(), public.my_records(), public.create_pod(text, text, timestamptz, int, int, int, text),
+    public.join_pod(uuid, int), public.leave_pod(uuid), public.set_fare(uuid, int, text[]),
+    public.mark_paid(uuid, boolean), public.send_message(uuid, text) from anon';
+  execute 'grant execute on function
+    public.sign_in_with_phone(text, text, text, boolean), public.my_account(), public.sign_out_device(),
+    public.delete_account(), public.my_records(), public.create_pod(text, text, timestamptz, int, int, int, text),
+    public.join_pod(uuid, int), public.leave_pod(uuid), public.set_fare(uuid, int, text[]),
+    public.mark_paid(uuid, boolean), public.send_message(uuid, text) to authenticated';
+exception when undefined_object then null; end $$;
 
--- ---------- 실시간 반영 켜기 ----------
+-- ---------- 실시간 반영 (private 스키마는 절대 추가하지 않음) ----------
 do $$ begin
   begin alter publication supabase_realtime add table pods;     exception when duplicate_object then null; end;
   begin alter publication supabase_realtime add table members;  exception when duplicate_object then null; end;
   begin alter publication supabase_realtime add table messages; exception when duplicate_object then null; end;
 end $$;
 
--- ---------- 데모 데이터 (실제 같이카 방에 올라온 경로를 참고, 이름은 가명) ----------
-delete from pods where host_id like 'seed-%';
-with s(host, name, origin, dest, mins, cap, lug, note, extra) as (values
-  ('seed-1', '새내기', '한동대 택시정류장', '포항역',            90, 4, 2, 'KTX 타요', 1),
-  ('seed-2', '복학생', '한동대 택시정류장', '포항시외버스터미널', 150, 4, 2, '',         2),
-  ('seed-3', '도서관러', '포항역',          '한동대',            200, 4, 3, '도착 기차 늦으면 채팅 주세요', 0),
-  ('seed-4', '야식러', '그할마(GS)',        '유야',               40, 4, 1, '중간하차 가능', 3),
-  ('seed-5', '느헴주민', '한동대 택시정류장', '양덕(다이소)',     300, 3, 1, '', 0)
+-- =============================================================
+-- 8. 데모 팟 (전화번호 없는 데모 계정. 기록은 만들지 않음 → 모두 "새 멤버")
+-- =============================================================
+delete from pods where host_id in (select id::text from private.accounts where is_demo);
+delete from members where user_id in (select id::text from private.accounts where is_demo);
+delete from private.accounts where is_demo;
+
+with s(n, name, origin, dest, mins, cap, lug, note, extra) as (values
+  (1, '새내기',   '한동대 택시정류장', '포항역',              90, 4, 2, 'KTX 타요', 1),
+  (2, '복학생',   '한동대 택시정류장', '포항시외버스터미널', 150, 4, 2, '',         2),
+  (3, '도서관러', '포항역',            '한동대',             200, 4, 3, '도착 기차 늦으면 채팅 주세요', 0),
+  (4, '야식러',   '그할마(GS)',        '유야',                40, 4, 1, '중간하차 가능', 3),
+  (5, '느헴주민', '한동대 택시정류장', '양덕(다이소)',       300, 3, 1, '', 0)
+), people as materialized (
+  select n, k, nick, gen_random_uuid() as id from (
+    select s.n, 0 as k, s.name as nick from s
+    union all
+    select s.n, g, '동승자' || g from s, generate_series(1, s.extra) g
+  ) x
+), accs as (
+  insert into private.accounts(id, nickname, is_demo)
+  select id, nick, true from people
+  returning id
 ), ins as (
   insert into pods(host_id, host_name, origin, dest, depart_at, capacity, max_luggage, note)
-  select host, name, origin, dest, now() + make_interval(mins => mins), cap, lug, note from s
-  returning id, host_id, host_name
+  select h.id::text, s.name, s.origin, s.dest, now() + make_interval(mins => s.mins), s.cap, s.lug, s.note
+  from s join people h on h.n = s.n and h.k = 0
+  returning id, host_id
 )
 insert into members(pod_id, user_id, nickname, luggage)
-select id, host_id, host_name, 0 from ins
-union all
-select ins.id, ins.host_id || '-m' || g, '동승자' || g, 0
-from ins join s on s.host = ins.host_id, generate_series(1, s.extra) g;
+select ins.id, m.id::text, m.nick, 0
+from ins
+join people h on h.id::text = ins.host_id
+join people m on m.n = h.n
+where exists (select 1 from accs);

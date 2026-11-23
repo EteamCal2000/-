@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { api } from './api/index.js'
-import { getIdentity, setNickname } from './lib/identity.js'
 import ListView from './views/ListView.jsx'
 import CreateView from './views/CreateView.jsx'
 import PodView from './views/PodView.jsx'
 import AboutView from './views/AboutView.jsx'
+import AuthSheet from './views/AuthSheet.jsx'
+import MeView from './views/MeView.jsx'
 
 function parseHash() {
   const h = location.hash.replace(/^#/, '') || '/'
@@ -12,6 +13,7 @@ function parseHash() {
   if (m) return { name: 'pod', id: m[1] }
   if (h.startsWith('/new')) return { name: 'new' }
   if (h.startsWith('/about')) return { name: 'about' }
+  if (h.startsWith('/me')) return { name: 'me' }
   return { name: 'list' }
 }
 
@@ -77,10 +79,18 @@ export function LoadError({ what, onRetry, compact }) {
 
 export default function App() {
   const [route, setRoute] = useState(parseHash())
-  const [me, setMe] = useState(getIdentity())
+  // account: undefined = 확인 중, null = 로그인 전(둘러보기), 객체 = 로그인한 계정 {id, nickname, phone_masked}
+  const [account, setAccount] = useState(undefined)
   const [toast, setToast] = useState(null)
-  const [askName, setAskName] = useState(null) // 닉네임 입력 후 이어서 실행할 콜백
+  const [auth, setAuth] = useState(null) // { intent, then }: 가입·로그인 후 이어서 실행할 행동
   const toastTimer = useRef(null)
+
+  useEffect(() => {
+    api.me().then((a) => setAccount(a || null)).catch((e) => { console.error(e); setAccount(null) })
+  }, [])
+
+  // 화면들이 쓰는 me: 로그인 전에는 id 가 없는 손님
+  const me = account || GUEST
 
   useEffect(() => {
     const on = () => { setRoute(parseHash()); window.scrollTo(0, 0) }
@@ -94,14 +104,13 @@ export default function App() {
     toastTimer.current = setTimeout(() => setToast(null), 3200)
   }, [])
 
-  // 닉네임이 필요할 때만 묻는다 (가입 없음)
-  const requireName = useCallback((then) => {
-    const cur = getIdentity()
-    if (cur.nickname) return then(cur)
-    setAskName(() => then)
-  }, [])
+  // 계정이 필요한 행동(합류·팟 올리기) 직전에만 가입을 묻고, 끝나면 그 행동을 이어서 실행한다
+  const requireAccount = useCallback((intent, then) => {
+    if (account) return then(account)
+    setAuth({ intent, then })
+  }, [account])
 
-  const ctx = { me, notify, requireName }
+  const ctx = { me, notify, requireAccount }
   const conn = useConnection()
   const modeLabel = api.mode !== 'live' ? '로컬 데모'
     : conn.disconnected ? '연결 끊김' : conn.status === 'connected' ? '실시간' : '연결 중'
@@ -116,9 +125,11 @@ export default function App() {
         <span className={`mode ${api.mode} ${modeClass}`} title={api.mode === 'live' ? '모든 기기와 실시간 공유 상태' : '이 브라우저에서만 저장되는 데모 모드'}>
           <i />{modeLabel}
         </span>
-        <button className="who" onClick={() => setAskName(() => () => {})}>
-          {me.nickname ? me.nickname : '닉네임 설정'}
-        </button>
+        {account !== undefined && (
+          <button className="who" onClick={() => (account ? go('/me') : requireAccount('login', () => {}))}>
+            {account ? account.nickname : '로그인'}
+          </button>
+        )}
       </header>
 
       <main>
@@ -135,20 +146,21 @@ export default function App() {
         {route.name === 'new' && <CreateView {...ctx} />}
         {route.name === 'pod' && <PodView key={route.id} id={route.id} {...ctx} />}
         {route.name === 'about' && <AboutView />}
+        {route.name === 'me' && <MeView {...ctx} account={account} onSignedOut={() => setAccount(null)} />}
       </main>
 
       {toast && <div className={`toast ${toast.kind}`} role="status">{toast.msg}</div>}
 
-      {askName && (
-        <NameSheet
-          initial={me.nickname}
-          onCancel={() => setAskName(null)}
-          onSave={(name) => {
-            const id = setNickname(name)
-            setMe(id)
-            const then = askName
-            setAskName(null)
-            then(id)
+      {auth && (
+        <AuthSheet
+          intent={auth.intent}
+          onCancel={() => setAuth(null)}
+          onDone={(acc, created) => {
+            setAccount(acc)
+            const then = auth.then
+            setAuth(null)
+            notify(created ? `가입했어요. 반가워요, ${acc.nickname}님!` : `${acc.nickname}님으로 로그인했어요.`, 'ok')
+            then(acc)
           }}
         />
       )}
@@ -156,20 +168,4 @@ export default function App() {
   )
 }
 
-function NameSheet({ initial, onSave, onCancel }) {
-  const [v, setV] = useState(initial || '')
-  return (
-    <div className="sheet-bg" onClick={onCancel}>
-      <form className="sheet" onClick={(e) => e.stopPropagation()}
-        onSubmit={(e) => { e.preventDefault(); if (v.trim()) onSave(v) }}>
-        <h3>닉네임만 정하면 끝</h3>
-        <p className="muted">설치·가입·전화번호 없이 이용해요. 동승자에게는 닉네임만 보여요.</p>
-        <input autoFocus maxLength={12} placeholder="예: 로뎀관 칼빈" value={v} onChange={(e) => setV(e.target.value)} />
-        <div className="row gap">
-          <button type="button" className="btn ghost" onClick={onCancel}>취소</button>
-          <button className="btn primary grow" disabled={!v.trim()}>확인</button>
-        </div>
-      </form>
-    </div>
-  )
-}
+const GUEST = { id: null, nickname: '', guest: true }

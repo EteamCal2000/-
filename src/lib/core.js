@@ -28,6 +28,34 @@ export const ERR = {
   NOT_MEMBER: '팟 멤버만 할 수 있어요.',
   BAD_FARE: '요금을 1,000원 이상으로 입력해 주세요.',
   DEBT: '보내지 않은 정산이 있어요. 정산을 마쳐야 새 팟에 참여할 수 있어요.',
+  AUTH_REQUIRED: '로그인이 필요해요.',
+  NO_SESSION: '로그인 준비에 실패했어요. 잠시 후 다시 시도해 주세요.',
+  BAD_PHONE: '010으로 시작하는 휴대전화 번호 11자리를 입력해 주세요.',
+  BAD_CODE: '인증번호는 숫자 4~6자리예요.',
+  NOT_VERIFIED: '문자 인증이 끝나지 않았어요. 인증번호를 다시 받아 주세요.',
+  BAD_NICKNAME: '닉네임은 1~12자로 정해 주세요.',
+  CONSENT_REQUIRED: '개인정보 수집·이용에 동의해야 가입할 수 있어요.',
+  ACTIVE_POD: '출발 전인 팟에 참여 중이에요. 팟에서 나가거나 정산을 마친 뒤 탈퇴할 수 있어요.',
+}
+
+// ---- 전화번호 (화면 입력용. 최종 확인은 서버가 한다) ----
+export const phoneDigits = (v) => String(v || '').replace(/\D/g, '').slice(0, 11)
+export function formatPhone(v) {
+  const d = phoneDigits(v)
+  if (d.length < 4) return d
+  if (d.length < 8) return `${d.slice(0, 3)}-${d.slice(3)}`
+  return `${d.slice(0, 3)}-${d.slice(3, 7)}-${d.slice(7)}`
+}
+export const isValidPhone = (v) => /^010\d{8}$/.test(phoneDigits(v))
+
+// ---- 신뢰 기록 요약 → 화면 문구 (CLAUDE.md '정산 기록 공개 범위') ----
+export const NEW_MEMBER_RIDES = 3
+export function trustText(t) {
+  if (!t || t.rides < NEW_MEMBER_RIDES) return { text: '새 멤버 · 아직 기록이 적어요', warn: false, isNew: true }
+  const parts = [`탑승 ${t.rides}회`]
+  if (t.owed > 0) parts.push(`정산 ${t.settled}/${t.owed}`)
+  parts.push(`노쇼 ${t.noshow}회`)
+  return { text: parts.join(' · '), warn: t.noshow > 0 || t.settled < t.owed, isNew: false }
 }
 
 // 정산: 동승자는 1/n을 10원 단위 올림, 나머지는 먼저 결제한 Host 몫
@@ -97,6 +125,6 @@ export function shareText(pod) {
     `${pod.origin} → ${pod.dest}`,
     `현재 ${pod.members.length}/${pod.capacity} · 캐리어 ${lug}/${pod.max_luggage}`,
     pod.note ? `메모: ${pod.note}` : null,
-    `👉 가입 없이 바로 합류: ${shareUrl(pod.id)}`,
+    `👉 링크에서 바로 합류: ${shareUrl(pod.id)}`,
   ].filter(Boolean).join('\n')
 }

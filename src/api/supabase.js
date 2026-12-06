@@ -16,6 +16,7 @@ export function makeSupabaseApi(url, key) {
     if (recovered) changeListeners.forEach((l) => l()) // 끊긴 동안 놓친 변경을 다시 불러온다
   }
   let statusChannel = null
+  let dataChannel = null
   const watchStatus = () => {
     if (statusChannel) return
     statusChannel = sb.channel('gachika-status').subscribe((st) => {
@@ -117,16 +118,22 @@ export function makeSupabaseApi(url, key) {
       return () => statusListeners.delete(fn)
     },
 
+    // 실시간 채널은 하나만 열고 구독자들에게 나눠 준다.
+    // (같은 이름의 채널을 두 번 subscribe 하면 supabase-js 가 오류를 던져 화면 전체가 멈춘다)
     subscribe(onChange) {
       changeListeners.add(onChange)
-      const ch = sb
-        .channel('gachika-all')
-        .on('postgres_changes', { event: '*', schema: 'public', table: 'pods' }, onChange)
-        .on('postgres_changes', { event: '*', schema: 'public', table: 'members' }, onChange)
-        .on('postgres_changes', { event: '*', schema: 'public', table: 'messages' }, onChange)
-        .on('postgres_changes', { event: '*', schema: 'public', table: 'join_requests' }, onChange)
-        .subscribe()
-      return () => { changeListeners.delete(onChange); sb.removeChannel(ch) }
+      if (!dataChannel) {
+        const fire = () => changeListeners.forEach((l) => l())
+        dataChannel = sb
+          .channel('gachika-all')
+          .on('postgres_changes', { event: '*', schema: 'public', table: 'pods' }, fire)
+          .on('postgres_changes', { event: '*', schema: 'public', table: 'members' }, fire)
+          .on('postgres_changes', { event: '*', schema: 'public', table: 'messages' }, fire)
+          .on('postgres_changes', { event: '*', schema: 'public', table: 'join_requests' }, fire)
+          .subscribe()
+      }
+      // 채널은 앱이 열려 있는 동안 유지한다 (화면 전환 때 닫았다 다시 열면 같은 이름 충돌이 생길 수 있음)
+      return () => { changeListeners.delete(onChange) }
     },
   }
 }

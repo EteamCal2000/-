@@ -2,7 +2,7 @@ import { useMemo, useState } from 'react'
 import { api } from '../api/index.js'
 import { useLive, go, LoadError } from '../App.jsx'
 import { t } from '../i18n.js'
-import { podState, stateLabel, fmtDate, fmtTime, myDebt, placeLabel, isKnownPlace } from '../lib/core.js'
+import { podState, stateLabel, fmtDate, fmtTime, myDebt, placeLabel, isKnownPlace, placeFilterMatch } from '../lib/core.js'
 import { DebtNotice } from './PodView.jsx'
 import PlacePicker from './PlacePicker.jsx'
 import Seats from './Seats.jsx'
@@ -36,8 +36,8 @@ export default function ListView({ me }) {
       const s = podState(p)
       if (s === 'cancelled' || s === 'expired') return false
       if (onlyOpen && s !== 'open') return false
-      if (origin && p.origin !== origin) return false
-      if (dest && p.dest !== dest) return false
+      if (!placeFilterMatch(p.origin, origin)) return false
+      if (!placeFilterMatch(p.dest, dest)) return false
       const d = new Date(p.depart_at).toDateString()
       if (day === 'today' && d !== today.toDateString()) return false
       if (day === 'tomorrow' && d !== tmr.toDateString()) return false

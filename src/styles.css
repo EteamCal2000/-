@@ -413,9 +413,10 @@ h1 { font-size: var(--text-xl); margin: 4px 0 16px; letter-spacing: -0.5px; }
 .star { flex: none; width: 48px; height: 48px; border: 0; background: none; font-size: var(--text-lg); color: var(--color-text-3); }
 .star.on { color: var(--color-text); }
 .place-empty { margin: var(--space-3) 0 !important; }
-.place-custom { margin-top: var(--space-3); }
-.place-custom input { margin-bottom: 0 !important; font-size: var(--text-md) !important; }
-.place-custom .row { align-items: stretch; }
+.place-custom { margin-bottom: var(--space-2); }
+.place-custom .place-pick { color: var(--color-text); }
+.place-row.custom-open { gap: var(--space-2); padding: var(--space-2); }
+.place-custom input { margin-bottom: 0 !important; font-size: var(--text-md) !important; min-height: 44px !important; }
 
 /* 표정 (색으로 평가하지 않는다: 모든 단계가 같은 중립 배경) */
 .face {

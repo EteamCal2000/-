@@ -30,6 +30,12 @@ export function placeLabel(name) {
   return isEn() && PLACE_BY_ID[name] ? PLACE_BY_ID[name].en : name
 }
 const norm = (s) => String(s || '').toLowerCase().replace(/\s+/g, '')
+// 목록 필터: 보기에 있는 장소는 정확히, 직접 입력한 글자는 포함 여부로 비교
+export function placeFilterMatch(podPlace, filter) {
+  if (!filter) return true
+  if (isKnownPlace(filter)) return podPlace === filter
+  return norm(podPlace).includes(norm(filter)) || placeMatches(podPlace, filter)
+}
 export function placeMatches(name, query) {
   const q = norm(query)
   if (!q) return true

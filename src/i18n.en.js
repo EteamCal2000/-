@@ -169,8 +169,6 @@ export const EN = {
   "검색 결과": "Results",
   "장소": "Places",
   "“{q}”에 맞는 장소가 없어요.": "No places match “{q}”.",
-  "“{q}” 직접 입력해서 쓰기": "Use “{q}” as a custom place",
-  "기타 · 목록에 없는 곳 직접 입력": "Other · type a place not on the list",
   "예: 로뎀관 앞": "e.g. In front of Rodem Hall",
   "장소 직접 입력": "Type a place",
   "정하기": "Use",
@@ -306,4 +304,6 @@ export const EN = {
   "연결 중": "Connecting",
   "모든 기기와 실시간 공유 상태": "Shared live across all devices",
   "이 브라우저에서만 저장되는 데모 모드": "Demo mode saved only in this browser",
+  "기타: 직접 입력": "Other: type a place",
+  "기타: “{q}”(으)로 정하기": "Other: use “{q}”",
 }

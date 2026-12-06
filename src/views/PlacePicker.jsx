@@ -4,8 +4,9 @@ import { t } from '../i18n.js'
 import { PLACES, placeLabel, placeMatches, isKnownPlace, getFavPlaces, toggleFavPlace } from '../lib/core.js'
 
 // 장소 선택: 검색 + 즐겨찾기(★, 이 기기에 저장) + '기타' 직접 입력
-//   mode 'pick'  : 팟 만들기 (직접 입력 가능)
+//   mode 'pick'  : 팟 만들기
 //   mode 'filter': 목록 필터 ('전체' 포함, 지금 올라온 팟의 직접 입력 장소도 보여줌)
+//   두 모드 모두 맨 위 '기타: 직접 입력'으로 목록에 없는 장소를 쓸 수 있다
 export default function PlacePicker({ value, onChange, label, mode = 'pick', extraPlaces = [] }) {
   const [open, setOpen] = useState(false)
   return (
@@ -60,6 +61,26 @@ function PlaceSheet({ value, label, mode, extraPlaces, onPick, onClose }) {
           value={q} onChange={(e) => { setQ(e.target.value); setCustom(null) }} />
 
         <div className="place-scroll">
+          {/* 기타: 목록에 없는 장소를 직접 입력 — 찾기 쉽게 맨 위에 둔다 */}
+          <ul className="place-list place-custom">
+            {custom === null ? (
+              <li className="place-row">
+                <button type="button" className="place-pick" onClick={() => setCustom(query)}>
+                  <span aria-hidden="true">✏️</span>
+                  <span>{query && !exact ? t('기타: “{q}”(으)로 정하기', { q: query }) : t('기타: 직접 입력')}</span>
+                </button>
+              </li>
+            ) : (
+              <li className="place-row custom-open">
+                {/* 팟 만들기 폼 안에서 열리므로 <form>을 중첩하지 않고 Enter 키로 처리 */}
+                <input className="grow" autoFocus maxLength={30} placeholder={t('예: 로뎀관 앞')} value={custom}
+                  onChange={(e) => setCustom(e.target.value)} aria-label={t('장소 직접 입력')}
+                  onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); if (custom.trim()) onPick(custom.trim().slice(0, 30)) } }} />
+                <button type="button" className="btn solid" disabled={!custom.trim()} onClick={() => onPick(custom.trim().slice(0, 30))}>{t('정하기')}</button>
+              </li>
+            )}
+          </ul>
+
           {mode === 'filter' && !query && (
             <ul className="place-list">
               <li className={`place-row ${!value ? 'on' : ''}`}>
@@ -82,23 +103,6 @@ function PlaceSheet({ value, label, mode, extraPlaces, onPick, onClose }) {
 
           {hits.length === 0 && <p className="muted place-empty">{t('“{q}”에 맞는 장소가 없어요.', { q: query })}</p>}
 
-          {mode === 'pick' && (
-            <div className="place-custom">
-              {custom === null ? (
-                <button type="button" className="btn wide" onClick={() => setCustom(query)}>
-                  {query && !exact ? t('“{q}” 직접 입력해서 쓰기', { q: query }) : t('기타 · 목록에 없는 곳 직접 입력')}
-                </button>
-              ) : (
-                // 팟 만들기 폼 안에서 열리므로 <form>을 중첩하지 않고 Enter 키로 처리
-                <div className="row gap">
-                  <input className="grow" autoFocus maxLength={30} placeholder={t('예: 로뎀관 앞')} value={custom}
-                    onChange={(e) => setCustom(e.target.value)} aria-label={t('장소 직접 입력')}
-                    onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); if (custom.trim()) onPick(custom.trim().slice(0, 30)) } }} />
-                  <button type="button" className="btn solid" disabled={!custom.trim()} onClick={() => onPick(custom.trim().slice(0, 30))}>{t('정하기')}</button>
-                </div>
-              )}
-            </div>
-          )}
         </div>
 
         <button type="button" className="btn ghost wide" onClick={onClose}>{t('닫기')}</button>

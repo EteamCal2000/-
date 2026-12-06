@@ -33,7 +33,7 @@ export function makeSupabaseApi(url, key) {
     return data
   }
 
-  // 신뢰 기록 요약: 숫자만 받는다 (번호·원본 기록 없음)
+  // 공개 프로필 요약: 표정과 완료 횟수만 받는다 (번호·점수·원본 기록 없음)
   const trust = async (ids) => {
     const uniq = [...new Set(ids.filter(Boolean))]
     if (!uniq.length) return {}
@@ -49,23 +49,26 @@ export function makeSupabaseApi(url, key) {
       const since = new Date(Date.now() - 6 * 3600 * 1000).toISOString()
       const { data, error } = await sb
         .from('pods')
-        .select('*, members(*)')
+        .select('*, members(*), join_requests(*)')
         .gte('depart_at', since)
         .order('depart_at', { ascending: true })
         .limit(200)
       if (error) throw new Error(error.message)
-      return data
+      // join_requests 는 RLS로 '내 요청'이나 '내가 모집한 팟의 요청'만 온다
+      return data.map(({ join_requests, ...p }) => ({ ...p, requests: join_requests || [] }))
     },
 
     async getPod(id) {
-      const { data, error } = await sb.from('pods').select('*, members(*), messages(*)').eq('id', id).maybeSingle()
+      const { data, error } = await sb.from('pods').select('*, members(*), messages(*), join_requests(*)').eq('id', id).maybeSingle()
       if (error) throw new Error(error.message)
-      if (data) {
-        data.members.sort((a, b) => a.joined_at.localeCompare(b.joined_at))
-        data.messages.sort((a, b) => a.id - b.id)
-        data.trust = await trust(data.members.map((m) => m.user_id)).catch(() => ({}))
-      }
-      return data
+      if (!data) return data
+      const { join_requests, ...pod } = data
+      pod.requests = (join_requests || []).sort((a, b) => a.created_at.localeCompare(b.created_at))
+      pod.members.sort((a, b) => a.joined_at.localeCompare(b.joined_at))
+      pod.messages.sort((a, b) => a.id - b.id)
+      const ids = [pod.host_id, ...pod.members.map((m) => m.user_id), ...pod.requests.filter((r) => r.status === 'pending').map((r) => r.user_id)]
+      pod.profiles = await trust(ids).catch(() => ({}))
+      return pod
     },
 
     // ---- 계정 (인증 방식은 src/auth/phoneAuth.js 에서만 바뀐다) ----
@@ -99,6 +102,8 @@ export function makeSupabaseApi(url, key) {
       p_capacity: f.capacity, p_max_luggage: f.maxLuggage, p_luggage: f.luggage, p_note: f.note,
     }),
     joinPod: (_me, podId, luggage) => rpc('join_pod', { p_pod: podId, p_luggage: luggage }),
+    cancelRequest: (podId) => rpc('cancel_request', { p_pod: podId }),
+    respondRequest: (podId, userId, accept) => rpc('respond_request', { p_pod: podId, p_user: userId, p_accept: accept }),
     leavePod: (_me, podId) => rpc('leave_pod', { p_pod: podId }),
     setFare: (_me, podId, fare, noshow = []) => rpc('set_fare', { p_pod: podId, p_fare: fare, p_noshow: noshow }),
     markPaid: (_me, podId, paid) => rpc('mark_paid', { p_pod: podId, p_paid: paid }),
@@ -119,6 +124,7 @@ export function makeSupabaseApi(url, key) {
         .on('postgres_changes', { event: '*', schema: 'public', table: 'pods' }, onChange)
         .on('postgres_changes', { event: '*', schema: 'public', table: 'members' }, onChange)
         .on('postgres_changes', { event: '*', schema: 'public', table: 'messages' }, onChange)
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'join_requests' }, onChange)
         .subscribe()
       return () => { changeListeners.delete(onChange); sb.removeChannel(ch) }
     },

@@ -1,8 +1,10 @@
 import { useMemo, useState } from 'react'
 import { api } from '../api/index.js'
 import { useLive, go } from '../App.jsx'
-import { PLACES, ERR, podState } from '../lib/core.js'
+import { t } from '../i18n.js'
+import { errText, podState } from '../lib/core.js'
 import { PodCard } from './ListView.jsx'
+import PlacePicker from './PlacePicker.jsx'
 
 function localInputValue(d) {
   const p = (n) => String(n).padStart(2, '0')
@@ -32,54 +34,52 @@ export default function CreateView({ me, notify, requireAccount }) {
 
   const submit = (e) => {
     e.preventDefault()
-    if (f.origin === f.dest) return notify('출발지와 도착지가 같아요.', 'warn')
-    if (new Date(f.at).getTime() < Date.now() - 5 * 60000) return notify('이미 지난 시각이에요.', 'warn')
+    if (!f.origin.trim() || !f.dest.trim()) return notify(errText('BAD_PLACE'), 'warn')
+    if (f.origin.trim() === f.dest.trim()) return notify(errText('SAME_PLACE'), 'warn')
+    if (new Date(f.at).getTime() < Date.now() - 5 * 60000) return notify(t('이미 지난 시각이에요.'), 'warn')
     requireAccount('create', async (who) => {
       setBusy(true)
       try {
         const r = await api.createPod(who, { ...f, departAt: new Date(f.at).toISOString() })
         if (!r.ok) {
-          notify(ERR[r.code] || r.code, 'warn')
+          notify(errText(r.code), 'warn')
           if (r.conflict) go(`/p/${r.conflict}`)
           if (r.debt) go(`/p/${r.debt.pod}`)
           return
         }
         go(`/p/${r.id}?new=1`)
       } catch (err) {
-        notify('오류: ' + err.message, 'warn')
+        console.error(err)
+        notify(t('잠시 후 다시 시도해 주세요.'), 'warn')
       } finally { setBusy(false) }
     })
   }
 
   return (
     <form className="page form" onSubmit={submit}>
-      <h1>팟 만들기</h1>
+      <h1>{t('팟 만들기')}</h1>
 
       <div className="field-row">
-        <label className="field">출발
-          <select value={f.origin} onChange={set('origin')}>{PLACES.map((x) => <option key={x}>{x}</option>)}</select>
-        </label>
-        <button type="button" className="swap" aria-label="바꾸기" onClick={() => setF({ ...f, origin: f.dest, dest: f.origin })}>⇄</button>
-        <label className="field">도착
-          <select value={f.dest} onChange={set('dest')}>{PLACES.map((x) => <option key={x}>{x}</option>)}</select>
-        </label>
+        <div className="field"><PlacePicker label={t('출발')} value={f.origin} onChange={(v) => setF({ ...f, origin: v })} /></div>
+        <button type="button" className="swap" aria-label={t('출발지와 도착지 바꾸기')} onClick={() => setF({ ...f, origin: f.dest, dest: f.origin })}>⇄</button>
+        <div className="field"><PlacePicker label={t('도착')} value={f.dest} onChange={(v) => setF({ ...f, dest: v })} /></div>
       </div>
 
-      <label className="field">탑승 시각
+      <label className="field">{t('탑승 시각')}
         <input type="datetime-local" value={f.at} onChange={(e) => setF({ ...f, at: e.target.value })} required />
-        <small>기차·버스 시각이 아니라, 택시 타는 곳에 모일 예상 시각이에요.</small>
+        <small>{t('기차·버스 시각이 아니라, 택시 타는 곳에 모일 예상 시각이에요.')}</small>
       </label>
 
-      <div className="field">정원 (나 포함)
+      <div className="field">{t('정원 (나 포함)')}
         <div className="seg">
           {[2, 3, 4].map((n) => (
-            <button type="button" key={n} className={f.capacity === n ? 'on' : ''} onClick={() => setF({ ...f, capacity: n })}>{n}명</button>
+            <button type="button" key={n} className={f.capacity === n ? 'on' : ''} onClick={() => setF({ ...f, capacity: n })}>{t('{n}명', { n })}</button>
           ))}
         </div>
       </div>
 
       <div className="field-row">
-        <div className="field">받을 수 있는 캐리어 (총)
+        <div className="field">{t('받을 수 있는 캐리어 (총)')}
           <div className="seg">
             {[0, 1, 2, 3].map((n) => (
               <button type="button" key={n} className={f.maxLuggage === n ? 'on' : ''}
@@ -87,7 +87,7 @@ export default function CreateView({ me, notify, requireAccount }) {
             ))}
           </div>
         </div>
-        <div className="field">내 캐리어
+        <div className="field">{t('내 캐리어')}
           <div className="seg">
             {[0, 1, 2].map((n) => (
               <button type="button" key={n} disabled={n > f.maxLuggage} className={f.luggage === n ? 'on' : ''} onClick={() => setF({ ...f, luggage: n })}>{n}</button>
@@ -95,22 +95,22 @@ export default function CreateView({ me, notify, requireAccount }) {
           </div>
         </div>
       </div>
-      <small className="muted">캐리어가 다 차면 캐리어 있는 사람의 합류는 자동으로 막혀요. (‘캐리어 마감’ 자동화)</small>
+      <small className="muted">{t('캐리어가 다 차면 캐리어 있는 사람의 합류는 자동으로 막혀요.')}</small>
 
-      <label className="field">메모 (선택)
-        <input maxLength={60} placeholder="예: 중간하차 가능, KTX 타요" value={f.note} onChange={set('note')} />
+      <label className="field">{t('메모 (선택)')}
+        <input maxLength={60} placeholder={t('예: 중간하차 가능, KTX 타요')} value={f.note} onChange={set('note')} />
       </label>
 
       {similar.length > 0 && (
         <div className="similar">
-          <p><b>잠깐!</b> 비슷한 팟이 이미 있어요. 새로 만들기보다 합류하면 더 빨리 채워져요.</p>
+          <p><b>{t('잠깐!')}</b> {t('비슷한 팟이 이미 있어요. 새로 만들기보다 합류하면 더 빨리 채워져요.')}</p>
           {similar.map((p) => <PodCard key={p.id} pod={p} me={me} />)}
         </div>
       )}
 
       <div className="sticky-actions">
-        <button type="button" className="btn ghost" onClick={() => history.back()}>취소</button>
-        <button className="btn primary grow" disabled={busy}>{busy ? '만드는 중…' : '팟 올리기'}</button>
+        <button type="button" className="btn ghost" onClick={() => history.back()}>{t('취소')}</button>
+        <button className="btn primary grow" disabled={busy}>{busy ? t('만드는 중…') : t('팟 올리기')}</button>
       </div>
     </form>
   )

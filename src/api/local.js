@@ -1,10 +1,10 @@
 // Supabase 키가 없을 때 쓰는 로컬 데모 백엔드.
 // 같은 브라우저의 탭끼리만 공유되며, 규칙은 supabase/schema.sql 과 동일합니다.
 // 계정도 브라우저 안에서 흉내 냅니다(전화번호 1개 = 계정 1개, 번호는 계정 함수 밖으로 나가지 않음).
-import { CONFLICT_WINDOW_MIN, splitFare, phoneDigits } from '../lib/core.js'
+import { CONFLICT_WINDOW_MIN, BOARDING_CHECK_LEAD_MIN, splitFare, phoneDigits, scoreOf } from '../lib/core.js'
 import { sendCode, verifyCode } from '../auth/phoneAuth.js'
 
-const KEY = 'gachika-local-db-v2'
+const KEY = 'gachika-local-db-v4'
 const SESSION = 'gachika-local-session'
 let chan = null
 try { chan = new BroadcastChannel('gachika') } catch {}
@@ -22,7 +22,7 @@ function seed() {
       const m = acc(`동승자${i}`)
       members.push({ pod_id: id, user_id: m.id, nickname: m.nickname, luggage: 0, paid: false, boarded: true, joined_at: new Date(now - 500000 + i).toISOString() })
     }
-    return { id, host_id: host.id, host_name: name, origin, dest, depart_at: at, capacity: cap, max_luggage: lug, note, fare: null, fare_set_at: null, status: 'open', created_at: new Date(now - 600000).toISOString(), members, messages: [] }
+    return { id, host_id: host.id, host_name: name, origin, dest, depart_at: at, capacity: cap, max_luggage: lug, note, fare: null, fare_set_at: null, status: 'open', created_at: new Date(now - 600000).toISOString(), members, messages: [], requests: [] }
   }
   const pods = [
     mk('새내기', '한동대 택시정류장', '포항역', 90, 4, 2, 'KTX 타요', 1),
@@ -37,7 +37,11 @@ function seed() {
 function load() {
   try {
     const raw = localStorage.getItem(KEY)
-    if (raw) return JSON.parse(raw)
+    if (raw) {
+      const db = JSON.parse(raw)
+      db.pods.forEach((p) => { p.requests ||= [] })
+      return db
+    }
   } catch {}
   const db = seed()
   save(db, false)
@@ -80,25 +84,32 @@ function unpaid(db, userId) {
   }
   return null
 }
+// 서버의 private.score_of 와 같은 규칙 (완료 = 정산된 팟에 실제 탑승, 노쇼는 최근 180일만 점수에 반영)
+function scoreFor(db, id) {
+  let completed = 0, recent = 0, total = 0
+  for (const p of db.pods) {
+    const m = p.members.find((x) => x.user_id === id)
+    if (!m || p.fare == null) continue
+    if (m.boarded !== false) { if (p.status === 'open') completed++ }
+    else {
+      total++
+      if (Date.now() - new Date(p.depart_at).getTime() < 180 * 86400e3) recent++
+    }
+  }
+  return { ...scoreOf(completed, recent), noshow_total: total }
+}
+// 다른 사람에게 주는 공개 요약: 표정과 완료 횟수만
 function trustOf(db, ids) {
   const out = {}
-  const now = Date.now()
-  for (const id of [...new Set(ids)].slice(0, 30)) {
-    const t = { user_id: id, rides: 0, owed: 0, settled: 0, noshow: 0 }
-    for (const p of db.pods) {
-      const m = p.members.find((x) => x.user_id === id)
-      if (!m || p.fare == null || p.status !== 'open') continue
-      if (m.boarded !== false) {
-        t.rides++
-        if (p.host_id !== id) {
-          if (m.paid || now - new Date(p.fare_set_at).getTime() > 48 * 3600e3) t.owed++
-          if (m.paid) t.settled++
-        }
-      } else if (now - new Date(p.depart_at).getTime() < 90 * 86400e3) t.noshow++
-    }
-    out[id] = t
+  for (const id of [...new Set(ids.filter(Boolean))].slice(0, 30)) {
+    const sc = scoreFor(db, id)
+    out[id] = { user_id: id, completed: sc.completed, face: sc.face }
   }
   return out
+}
+// RLS 흉내: 요청은 본인 것과 내가 모집한 팟의 것만
+function visibleRequests(p, meId) {
+  return (p.requests || []).filter((r) => r.user_id === meId || p.host_id === meId)
 }
 
 export function makeLocalApi() {
@@ -107,22 +118,28 @@ export function makeLocalApi() {
     async listPods() {
       await delay()
       const since = Date.now() - 6 * 3600 * 1000
-      return clone(load().pods.filter((p) => new Date(p.depart_at).getTime() >= since)
-        .sort((a, b) => a.depart_at.localeCompare(b.depart_at)))
+      const db = load()
+      const meId = current(db)?.id
+      return clone(db.pods.filter((p) => new Date(p.depart_at).getTime() >= since)
+        .sort((a, b) => a.depart_at.localeCompare(b.depart_at))
+        .map((p) => ({ ...p, messages: undefined, requests: visibleRequests(p, meId) })))
     },
     async getPod(id) {
       await delay()
       const db = load()
       const p = db.pods.find((x) => x.id === id)
       if (!p) return null
-      return { ...clone(p), trust: trustOf(db, p.members.map((m) => m.user_id)) }
+      const requests = visibleRequests(p, current(db)?.id)
+      const ids = [p.host_id, ...p.members.map((m) => m.user_id), ...requests.filter((r) => r.status === 'pending').map((r) => r.user_id)]
+      return { ...clone(p), requests: clone(requests), profiles: trustOf(db, ids) }
     },
 
     // ---- 계정 ----
     async me() {
       await delay()
-      const a = current(load())
-      return a ? pub(a) : null
+      const db = load()
+      const a = current(db)
+      return a ? { ...pub(a), score: scoreFor(db, a.id), approval_threshold: 75 } : null
     },
     sendCode: (digits) => sendCode(null, digits),
     async signIn({ digits, code, nickname, consent }) {
@@ -161,6 +178,7 @@ export function makeLocalApi() {
       const label = '탈퇴한 멤버'
       a.phone = null; a.nickname = label; a.deleted_at = new Date().toISOString()
       for (const p of db.pods) {
+        p.requests.forEach((r) => { if (r.user_id === a.id) { r.nickname = label; if (r.status === 'pending') { r.status = 'cancelled'; r.decided_at = new Date().toISOString() } } })
         if (p.host_id === a.id) p.host_name = label
         p.members.forEach((m) => { if (m.user_id === a.id) m.nickname = label })
         p.messages.forEach((m) => { if (m.user_id === a.id) m.nickname = label })
@@ -196,13 +214,16 @@ export function makeLocalApi() {
       const c = conflicting(db, me.id, f.departAt, null)
       if (c) return { ok: false, code: 'DUPLICATE', conflict: c.id }
       if (f.luggage > f.maxLuggage) return { ok: false, code: 'LUGGAGE' }
+      const origin = String(f.origin || '').trim(), dest = String(f.dest || '').trim()
+      if (!origin || !dest || origin.length > 30 || dest.length > 30) return { ok: false, code: 'BAD_PLACE' }
+      if (origin === dest) return { ok: false, code: 'SAME_PLACE' }
       const id = crypto.randomUUID()
       db.pods.push({
-        id, host_id: me.id, host_name: me.nickname, origin: f.origin, dest: f.dest, depart_at: f.departAt,
+        id, host_id: me.id, host_name: me.nickname, origin, dest, depart_at: f.departAt,
         capacity: f.capacity, max_luggage: f.maxLuggage, note: f.note || '', fare: null, fare_set_at: null, status: 'open',
         created_at: new Date().toISOString(),
         members: [{ pod_id: id, user_id: me.id, nickname: me.nickname, luggage: f.luggage, paid: false, boarded: true, joined_at: new Date().toISOString() }],
-        messages: [],
+        messages: [], requests: [],
       })
       save(db)
       return { ok: true, code: 'CREATED', id }
@@ -222,6 +243,20 @@ export function makeLocalApi() {
       if (c) return { ok: false, code: 'DUPLICATE', conflict: c.id }
       if (p.members.length >= p.capacity) return { ok: false, code: 'FULL' }
       if (p.members.reduce((s, m) => s + m.luggage, 0) + luggage > p.max_luggage) return { ok: false, code: 'LUGGAGE' }
+      // 점수가 기준 미만이면 모집자에게 탑승 요청 (서버 join_pod 와 같음)
+      if (scoreFor(db, me.id).needs_approval) {
+        const mine = p.requests.find((r) => r.user_id === me.id)
+        if (mine?.status === 'pending') return { ok: true, code: 'ALREADY_REQUESTED' }
+        if (mine?.status === 'declined') return { ok: false, code: 'DECLINED' }
+        const t0 = new Date(p.depart_at).getTime()
+        const other = db.pods.some((q) => q.id !== podId && q.requests.some((r) => r.user_id === me.id && r.status === 'pending') &&
+          Math.abs(new Date(q.depart_at).getTime() - t0) < 3600e3)
+        if (other) return { ok: false, code: 'DUPLICATE_REQUEST' }
+        const req = { pod_id: podId, user_id: me.id, nickname: me.nickname, luggage, status: 'pending', created_at: new Date().toISOString(), decided_at: null }
+        if (mine) Object.assign(mine, req); else p.requests.push(req)
+        save(db)
+        return { ok: true, code: 'REQUESTED' }
+      }
       p.members.push({ pod_id: podId, user_id: me.id, nickname: me.nickname, luggage, paid: false, boarded: true, joined_at: new Date().toISOString() })
       save(db)
       return { ok: true, code: 'JOINED', count: p.members.length }
@@ -234,8 +269,10 @@ export function makeLocalApi() {
       const p = db.pods.find((x) => x.id === podId)
       if (!p) return { ok: false, code: 'CLOSED' }
       if (p.fare != null) return { ok: false, code: 'DEPARTED' }
-      if (p.host_id === me.id) p.status = 'cancelled'
-      else p.members = p.members.filter((m) => m.user_id !== me.id)
+      if (p.host_id === me.id) {
+        p.status = 'cancelled'
+        p.requests.forEach((r) => { if (r.status === 'pending') { r.status = 'expired'; r.decided_at = new Date().toISOString() } })
+      } else p.members = p.members.filter((m) => m.user_id !== me.id)
       save(db)
       return { ok: true, code: 'LEFT' }
     },
@@ -247,6 +284,8 @@ export function makeLocalApi() {
       if (!me) return { ok: false, code: 'AUTH_REQUIRED' }
       const p = db.pods.find((x) => x.id === podId)
       if (!p || p.host_id !== me.id || p.status !== 'open' || p.fare != null) return { ok: false, code: 'NOT_HOST' }
+      if (new Date(p.depart_at).getTime() > Date.now() + BOARDING_CHECK_LEAD_MIN * 60000) return { ok: false, code: 'TOO_EARLY' }
+      p.requests.forEach((r) => { if (r.status === 'pending') { r.status = 'expired'; r.decided_at = new Date().toISOString() } })
       p.fare = fare
       p.fare_set_at = new Date().toISOString()
       p.members.forEach((m) => {
@@ -255,6 +294,37 @@ export function makeLocalApi() {
       })
       save(db)
       return { ok: true, code: 'FARE_SET' }
+    },
+    async cancelRequest(podId) {
+      await delay()
+      const db = load()
+      const me = current(db)
+      if (!me) return { ok: false, code: 'AUTH_REQUIRED' }
+      const r = db.pods.find((x) => x.id === podId)?.requests.find((x) => x.user_id === me.id && x.status === 'pending')
+      if (!r) return { ok: false, code: 'NO_REQUEST' }
+      r.status = 'cancelled'; r.decided_at = new Date().toISOString()
+      save(db)
+      return { ok: true, code: 'CANCELLED' }
+    },
+    async respondRequest(podId, userId, accept) {
+      await delay()
+      const db = load()
+      const me = current(db)
+      if (!me) return { ok: false, code: 'AUTH_REQUIRED' }
+      const p = db.pods.find((x) => x.id === podId)
+      if (!p || p.host_id !== me.id) return { ok: false, code: 'NOT_HOST' }
+      const r = p.requests.find((x) => x.user_id === userId && x.status === 'pending')
+      if (!r) return { ok: false, code: 'NO_REQUEST' }
+      const decide = (st) => { r.status = st; r.decided_at = new Date().toISOString(); save(db) }
+      if (!accept) { decide('declined'); return { ok: true, code: 'DECLINED' } }
+      if (p.status !== 'open' || p.fare != null) return { ok: false, code: 'CLOSED' }
+      if (unpaid(db, userId)) return { ok: false, code: 'REQUESTER_DEBT' }
+      if (conflicting(db, userId, p.depart_at, podId)) { decide('expired'); return { ok: false, code: 'REQUESTER_BUSY' } }
+      if (p.members.length >= p.capacity) return { ok: false, code: 'FULL' }
+      if (p.members.reduce((s, m) => s + m.luggage, 0) + r.luggage > p.max_luggage) return { ok: false, code: 'LUGGAGE' }
+      p.members.push({ pod_id: podId, user_id: userId, nickname: r.nickname, luggage: r.luggage, paid: false, boarded: true, joined_at: new Date().toISOString() })
+      decide('accepted')
+      return { ok: true, code: 'ACCEPTED' }
     },
     async markPaid(_me, podId, paid) {
       await delay()

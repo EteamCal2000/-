@@ -6,6 +6,7 @@ import PodView from './views/PodView.jsx'
 import AboutView from './views/AboutView.jsx'
 import AuthSheet from './views/AuthSheet.jsx'
 import MeView from './views/MeView.jsx'
+import { t, useLang, setLang } from './i18n.js'
 
 function parseHash() {
   const h = location.hash.replace(/^#/, '') || '/'
@@ -67,17 +68,18 @@ export function LoadError({ what, onRetry, compact }) {
   const [busy, setBusy] = useState(false)
   return (
     <div className="load-error" role="alert">
-      <h3>{what} 불러오지 못했어요</h3>
-      {!compact && <p>인터넷 연결을 확인한 뒤 다시 시도해 주세요. 계속 안 되면 잠시 후 다시 열어 주세요.</p>}
-      {compact && <p>지금 보이는 정보는 최신이 아닐 수 있어요.</p>}
+      <h3>{t('{what} 불러오지 못했어요', { what })}</h3>
+      {!compact && <p>{t('인터넷 연결을 확인한 뒤 다시 시도해 주세요. 계속 안 되면 잠시 후 다시 열어 주세요.')}</p>}
+      {compact && <p>{t('지금 보이는 정보는 최신이 아닐 수 있어요.')}</p>}
       <button className="btn solid" disabled={busy} onClick={() => { setBusy(true); onRetry(); setTimeout(() => setBusy(false), 1200) }}>
-        {busy ? '다시 불러오는 중…' : '다시 시도'}
+        {busy ? t('다시 불러오는 중…') : t('다시 시도')}
       </button>
     </div>
   )
 }
 
 export default function App() {
+  const lang = useLang() // 언어가 바뀌면 전체를 다시 그린다
   const [route, setRoute] = useState(parseHash())
   // account: undefined = 확인 중, null = 로그인 전(둘러보기), 객체 = 로그인한 계정 {id, nickname, phone_masked}
   const [account, setAccount] = useState(undefined)
@@ -85,9 +87,16 @@ export default function App() {
   const [auth, setAuth] = useState(null) // { intent, then }: 가입·로그인 후 이어서 실행할 행동
   const toastTimer = useRef(null)
 
+  const refreshMe = useCallback(() => api.me().then((a) => setAccount(a || null)).catch((e) => { console.error(e); setAccount((cur) => cur ?? null) }), [])
+  useEffect(() => { refreshMe() }, [refreshMe])
+  // 내 표정 점수는 정산·노쇼 기록으로 바뀌므로, 로그인한 동안에는 변경이 생길 때 다시 읽는다
+  const loggedIn = !!account
   useEffect(() => {
-    api.me().then((a) => setAccount(a || null)).catch((e) => { console.error(e); setAccount(null) })
-  }, [])
+    if (!loggedIn) return
+    let tm = null
+    const off = api.subscribe(() => { clearTimeout(tm); tm = setTimeout(refreshMe, 400) })
+    return () => { off(); clearTimeout(tm) }
+  }, [loggedIn, refreshMe])
 
   // 화면들이 쓰는 me: 로그인 전에는 id 가 없는 손님
   const me = account || GUEST
@@ -112,22 +121,26 @@ export default function App() {
 
   const ctx = { me, notify, requireAccount }
   const conn = useConnection()
-  const modeLabel = api.mode !== 'live' ? '로컬 데모'
-    : conn.disconnected ? '연결 끊김' : conn.status === 'connected' ? '실시간' : '연결 중'
+  const modeLabel = t(api.mode !== 'live' ? '로컬 데모'
+    : conn.disconnected ? '연결 끊김' : conn.status === 'connected' ? '실시간' : '연결 중')
   const modeClass = api.mode !== 'live' ? '' : conn.disconnected ? 'disconnected' : conn.status
 
   return (
     <div className="shell">
       <header className="topbar">
-        <button className="brand" onClick={() => go('/')} aria-label="홈">
+        <button className="brand" onClick={() => go('/')} aria-label={t('홈')}>
           <span className="logo">같이<b>카</b></span>
         </button>
-        <span className={`mode ${api.mode} ${modeClass}`} title={api.mode === 'live' ? '모든 기기와 실시간 공유 상태' : '이 브라우저에서만 저장되는 데모 모드'}>
+        <span className={`mode ${api.mode} ${modeClass}`} title={t(api.mode === 'live' ? '모든 기기와 실시간 공유 상태' : '이 브라우저에서만 저장되는 데모 모드')}>
           <i />{modeLabel}
         </span>
+        <button className="lang" onClick={() => setLang(lang === 'ko' ? 'en' : 'ko')}
+          aria-label={lang === 'ko' ? 'Switch to English' : '한국어로 바꾸기'} lang={lang === 'ko' ? 'en' : 'ko'}>
+          {lang === 'ko' ? 'EN' : '한'}
+        </button>
         {account !== undefined && (
           <button className="who" onClick={() => (account ? go('/me') : requireAccount('login', () => {}))}>
-            {account ? account.nickname : '로그인'}
+            {account ? account.nickname : t('로그인')}
           </button>
         )}
       </header>
@@ -136,10 +149,10 @@ export default function App() {
         {conn.disconnected && (
           <div className="conn-banner" role="status" aria-live="polite">
             <div className="grow">
-              <b>실시간 연결이 끊겼어요</b>
-              빈자리 표시가 늦을 수 있어요. 자동으로 다시 연결하는 중이에요.
+              <b>{t('실시간 연결이 끊겼어요')}</b>
+              {t('빈자리 표시가 늦을 수 있어요. 자동으로 다시 연결하는 중이에요.')}
             </div>
-            <button className="btn" onClick={() => location.reload()}>새로고침</button>
+            <button className="btn" onClick={() => location.reload()}>{t('새로고침')}</button>
           </div>
         )}
         {route.name === 'list' && <ListView {...ctx} />}
@@ -157,9 +170,10 @@ export default function App() {
           onCancel={() => setAuth(null)}
           onDone={(acc, created) => {
             setAccount(acc)
+            refreshMe() // 표정 점수까지 포함한 계정 정보로 갱신
             const then = auth.then
             setAuth(null)
-            notify(created ? `가입했어요. 반가워요, ${acc.nickname}님!` : `${acc.nickname}님으로 로그인했어요.`, 'ok')
+            notify(created ? t('가입했어요. 반가워요, {name}님!', { name: acc.nickname }) : t('{name}님으로 로그인했어요.', { name: acc.nickname }), 'ok')
             then(acc)
           }}
         />

@@ -25,7 +25,7 @@ function seed() {
     return { id, host_id: host.id, host_name: name, origin, dest, depart_at: at, capacity: cap, max_luggage: lug, note, fare: null, fare_set_at: null, status: 'open', created_at: new Date(now - 600000).toISOString(), members, messages: [], requests: [] }
   }
   const pods = [
-    mk('새내기', '한동대 택시정류장', '포항역', 90, 4, 2, 'KTX 타요', 1),
+    mk('택정러', '한동대 택시정류장', '포항역', 90, 4, 2, 'KTX 타요', 1),
     mk('복학생', '한동대 택시정류장', '포항시외버스터미널', 150, 4, 2, '', 2),
     mk('도서관러', '포항역', '한동대', 200, 4, 3, '도착 기차 늦으면 채팅 주세요', 0),
     mk('야식러', '그할마(GS)', '유야', 40, 4, 1, '중간하차 가능', 3),
